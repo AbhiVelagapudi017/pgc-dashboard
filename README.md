@@ -22,6 +22,8 @@ and sports has one account so it can't be compared.
 
 Next steps: add more accounts per category and label content formats.
 
+Related: [TikTok GamePlan "Catch Up" product teardown](TikTok-GamePlan-Catch-Up-Teardown.pdf)
+
 ![Shortlist](Shortlist.png)
 
 ## How to run

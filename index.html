@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PGC Content Performance</title>
+<style>
+:root{--bg:#f7f7f5;--surface:#fff;--ink:#1c1c1a;--muted:#66665f;--line:#e2e2dc;--accent:#2f5d8a;
+--warn-bg:#fff4d6;--warn:#7a4f00;--err-bg:#fde8e8;--err:#9b2222;--fake:#b3261e}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink)}
+header{padding:14px 24px;border-bottom:1px solid var(--line);background:var(--surface);display:flex;flex-wrap:wrap;gap:10px 20px;align-items:center}
+h1{font-size:17px;margin:0}
+.controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.controls label{color:var(--muted);font-size:13px}
+button,select,input{font:inherit}
+button,select{padding:5px 10px;border:1px solid var(--line);background:var(--surface);border-radius:6px;cursor:pointer;color:var(--ink)}
+button:hover,select:hover{border-color:var(--muted)}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+input[type=number]{width:56px;padding:4px 6px;border:1px solid var(--line);border-radius:6px}
+main{padding:16px 24px 40px;max-width:1400px}
+#status{margin:0 0 12px;color:var(--muted)}
+.banner{padding:9px 12px;border-radius:6px;margin-bottom:12px}
+.banner.fake{background:var(--fake);color:#fff;font-weight:600}
+.banner.info{background:#e8eff6;color:#1f3f5f;font-weight:600}
+.banner.err{background:var(--err-bg);color:var(--err)}
+.banner.warn{background:var(--warn-bg);color:var(--warn)}
+nav.tabs{display:flex;gap:2px;border-bottom:1px solid var(--line);margin-bottom:14px}
+nav.tabs button{border:none;border-bottom:2px solid transparent;border-radius:0;background:none;padding:8px 14px;color:var(--muted)}
+nav.tabs button.active{color:var(--ink);border-bottom-color:var(--accent);font-weight:600}
+.table-wrap{overflow-x:auto;margin-bottom:22px}
+table{border-collapse:collapse;width:100%;background:var(--surface);border:1px solid var(--line)}
+th,td{padding:6px 10px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+th{font-weight:600;font-size:12px;color:var(--muted);white-space:nowrap;background:#fbfbf9}
+th.sortable{cursor:pointer;user-select:none}
+th.sortable:hover{color:var(--ink)}
+td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
+tr.lown td{color:var(--muted)}
+h2{font-size:15px;margin:18px 0 4px}
+.hint{color:var(--muted);font-size:12.5px;margin:0 0 8px;max-width:900px}
+.flag{color:var(--warn);font-size:12.5px}
+.sev-error{color:var(--err);font-weight:600;white-space:nowrap}
+.sev-rounded{color:var(--accent);font-weight:600;white-space:nowrap}
+.sev-warning{color:var(--warn);font-weight:600;white-space:nowrap}
+.vs{color:var(--muted);font-size:12px;display:block}
+textarea{width:100%;min-width:200px;min-height:46px;font:inherit;font-size:13px;border:1px solid var(--line);border-radius:4px;padding:4px 6px}
+.hidden{display:none}
+.reason{min-width:300px}
+.empty{color:var(--muted);padding:12px 0}
+</style>
+</head>
+<body>
+<header>
+  <h1>PGC Content Performance</h1>
+  <div class="controls">
+    <button class="primary" id="reload" title="Read the current data source again">Reload</button>
+    <button id="openFile">Open CSV…</button>
+    <input type="file" id="fileInput" accept=".csv,text/csv" class="hidden">
+  </div>
+  <div class="controls">
+    <label for="category">Category</label>
+    <select id="category"><option value="">All categories</option></select>
+    <label for="minPosts" title="Groups with fewer posts than this get a warning">Min posts to judge</label>
+    <input type="number" id="minPosts" min="1" value="5">
+  </div>
+</header>
+<main>
+  <div id="banners"></div>
+  <p id="status">No data loaded.</p>
+  <nav class="tabs" id="tabs">
+    <button data-tab="creators" class="active">Creators</button>
+    <button data-tab="formats">Formats</button>
+    <button data-tab="shortlist">Shortlist</button>
+    <button data-tab="issues">Data issues</button>
+  </nav>
+  <section id="tab-creators"></section>
+  <section id="tab-formats" class="hidden"></section>
+  <section id="tab-shortlist" class="hidden"></section>
+  <section id="tab-issues" class="hidden"></section>
+</main>
+
+<script>
+"use strict";
+// ---------- constants ----------
+const COLS = ['creator','category','post_url','post_date','date_recorded','format','length_seconds','followers','views','likes','comments','shares'];
+const COUNT_COLS = ['followers','views','likes','comments','shares'];
+// Columns the file may leave out entirely. Views that need them say so instead of failing.
+const OPTIONAL = ['format','followers'];
+// Other header names accepted for a column.
+const ALIASES = {account:'creator', handle:'creator', video_url:'post_url', url:'post_url'};
+// Each bucket includes its lower bound and excludes its upper bound (see README).
+const BUCKETS = [
+  {label:'under 15s',         max:15},
+  {label:'15s to under 30s',  max:30},
+  {label:'30s to under 60s',  max:60},
+  {label:'60s to under 3 min',max:180},
+  {label:'3 min or longer',   max:Infinity},
+];
+const MATURE_DAYS = 7;
+const DAY = 86400000;
+const DATA_URL = 'data/posts.csv';
+const LABEL_URL = 'data/posts_label.txt';   // optional one-line description of data/posts.csv
+
+const state = {rows:[], issues:[], source:null, tab:'creators', sort:{}, has:{format:true, followers:true}, label:''};
+const $ = s => document.querySelector(s);
+
+// ---------- helpers ----------
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtInt = v => v == null || isNaN(v) ? '—' : Math.round(v).toLocaleString('en-US');
+const fmtPct = v => v == null || isNaN(v) ? '—' : (v*100).toFixed(1) + '%';
+// Views ÷ followers, shown as a percentage with one decimal (0.004 → 0.4%).
+const fmtReach = v => v == null || isNaN(v) ? '—' : (v*100).toFixed(1) + '%';
+const fmtDate = t => new Date(t).toISOString().slice(0,10);
+function median(a){
+  if (!a.length) return NaN;
+  const s = [...a].sort((x,y)=>x-y), m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m-1] + s[m]) / 2;
+}
+function parseDate(s){
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (!m) return null;
+  const t = Date.UTC(+m[1], +m[2]-1, +m[3]);
+  return fmtDate(t) === s ? t : null;   // rejects 2026-02-31 etc.
+}
+const bucketIndex = len => BUCKETS.findIndex(b => len < b.max);
+// Counts: plain (1200000), comma-grouped (1,200,000) = exact; K/M/B suffix (1.2M) = rounded.
+const SUFFIX = {k:1e3, m:1e6, b:1e9};
+function parseCount(raw){
+  const t = raw.replace(/\s+/g, '');
+  if (/^\d+$/.test(t)) return {value:+t, rounded:false};
+  if (/^\d{1,3}(,\d{3})+$/.test(t)) return {value:+t.replace(/,/g, ''), rounded:false};
+  const m = /^(\d+(?:\.\d+)?)([kmb])$/i.exec(t);
+  if (m) return {value:Math.round(parseFloat(m[1]) * SUFFIX[m[2].toLowerCase()]), rounded:true};
+  return null;
+}
+const minPosts = () => Math.max(1, parseInt($('#minPosts').value, 10) || 1);
+const groupBy = (rows, keyFn) => rows.reduce((m, r) => { const k = keyFn(r); (m.get(k) || m.set(k, []).get(k)).push(r); return m; }, new Map());
+
+// ---------- CSV ----------
+function parseCSV(text){
+  text = text.replace(/^﻿/, '');
+  const rows = []; let row = [], f = '', q = false;
+  for (let i = 0; i < text.length; i++){
+    const c = text[i];
+    if (q){
+      if (c === '"'){ if (text[i+1] === '"'){ f += '"'; i++; } else q = false; }
+      else f += c;
+    } else if (c === '"') q = true;
+    else if (c === ','){ row.push(f); f = ''; }
+    else if (c === '\n' || c === '\r'){
+      if (c === '\r' && text[i+1] === '\n') i++;
+      row.push(f); rows.push(row); row = []; f = '';
+    } else f += c;
+  }
+  if (f !== '' || row.length){ row.push(f); rows.push(row); }
+  return rows;
+}
+function csvCell(v){
+  let s = String(v ?? '');
+  if (/^[=+\-@]/.test(s)) s = "'" + s;            // stop spreadsheets running text as formulas
+  return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+}
+
+// ---------- validation ----------
+function validate(table){
+  if (!table.length || table[0].every(c => !c.trim())) return {fatal:'The file is empty.'};
+  const header = table[0].map(h => { const k = h.trim().toLowerCase().replace(/[\s-]+/g, '_'); return ALIASES[k] || k; });
+  const missing = COLS.filter(c => !header.includes(c) && !OPTIONAL.includes(c));
+  if (missing.length) return {fatal:`Missing column(s): ${missing.join(', ')}. The header row must be: ${COLS.join(',')} (format and followers may be left out)`};
+  const has = {format: header.includes('format'), followers: header.includes('followers')};
+  const present = COLS.filter(c => header.includes(c));
+  const idx = Object.fromEntries(present.map(c => [c, header.indexOf(c)]));
+  const issues = [], rows = [], seenUrl = new Map();
+
+  for (let r = 1; r < table.length; r++){
+    const cells = table[r], line = r + 1;
+    if (cells.every(c => c.trim() === '')) continue;
+    const v = {}; COLS.forEach(c => v[c] = c in idx ? (cells[idx[c]] ?? '').trim() : '');
+    const errs = [], warns = [], roundedNotes = [];
+    const add = (arr, field, msg) => arr.push({field, msg});
+    const extra = cells.slice(header.length).filter(c => c.trim() !== '').length;
+    if (extra) add(errs, '(row)', `has ${extra} more value(s) than the header, so its columns are shifted. A number with commas, like 1,200,000, must be wrapped in double quotes: "1,200,000"`);
+    const rec = {line, creator:v.creator, category:v.category, url:v.post_url, format: has.format ? v.format : null};
+
+    for (const c of present) if (v[c] === '') add(errs, c, 'is empty');
+
+    if (v.length_seconds !== ''){
+      if (!/^\d+(\.\d+)?$/.test(v.length_seconds)) add(errs, 'length_seconds', `"${v.length_seconds}" is not a number of seconds`);
+      else { rec.length = +v.length_seconds; if (rec.length <= 0) add(errs, 'length_seconds', 'must be more than 0'); }
+    }
+    for (const c of COUNT_COLS){
+      if (v[c] === '') continue;
+      const n = parseCount(v[c]);
+      if (!n) add(errs, c, `"${v[c]}" is not a count. Use 1200000, 1,200,000 or a rounded value like 1.2M / 45.3K`);
+      else { rec[c] = n.value; if (n.rounded) roundedNotes.push(`${c} ${v[c]} → ${fmtInt(n.value)}`); }
+    }
+    rec.rounded = roundedNotes.length > 0;
+    const isRounded = c => roundedNotes.some(x => x.startsWith(c + ' '));
+    if (rec.followers === 0) add(errs, 'followers', 'is 0, so views ÷ followers cannot be calculated');
+    if (rec.views === 0) add(errs, 'views', 'is 0, so engagement rate cannot be calculated');
+    for (const c of ['likes','comments','shares'])
+      if (rec[c] != null && rec.views != null && rec[c] > rec.views){
+        if (isRounded(c) || isRounded('views'))   // rounding can push a value just past views
+          add(warns, c, `${c} (${fmtInt(rec[c])}) is higher than views (${fmtInt(rec.views)}) after converting rounded counts. Check the post (row is still used)`);
+        else add(errs, c, `${c} (${fmtInt(rec[c])}) is higher than views (${fmtInt(rec.views)}), probably a typo`);
+      }
+
+    for (const [c, k] of [['post_date','postDate'], ['date_recorded','recDate']]){
+      if (v[c] === '') continue;
+      const d = parseDate(v[c]);
+      if (d == null) add(errs, c, `"${v[c]}" is not a valid date in YYYY-MM-DD form`); else rec[k] = d;
+    }
+    if (rec.postDate != null && rec.recDate != null){
+      rec.age = (rec.recDate - rec.postDate) / DAY;
+      if (rec.age < 0) add(errs, 'date_recorded', 'is earlier than post_date');
+      else if (rec.age < MATURE_DAYS) add(warns, 'date_recorded', `is only ${rec.age} day(s) after post_date, so views may still be growing (row is still used)`);
+    }
+    if (v.post_url){
+      if (seenUrl.has(v.post_url)) add(errs, 'post_url', `same URL as line ${seenUrl.get(v.post_url)}`);
+      else seenUrl.set(v.post_url, line);
+    }
+
+    errs.forEach(e => issues.push({line, severity:'error', creator:v.creator, ...e}));
+    warns.forEach(e => issues.push({line, severity:'warning', creator:v.creator, ...e}));
+    if (!errs.length && rec.rounded) issues.push({line, severity:'rounded', creator:v.creator, field:'counts',
+      msg:`used rounded counts: ${roundedNotes.join('; ')}. This post's metrics are approximate (row is still used)`});
+    issues.forEach(i => { if (i.line === line) i.url = v.post_url; });
+    if (!errs.length){
+      rec.er = (rec.likes + rec.comments + rec.shares) / rec.views;
+      rec.reach = has.followers ? rec.views / rec.followers : NaN;
+      rec.bucket = bucketIndex(rec.length);
+      rec.immature = rec.age < MATURE_DAYS;
+      rows.push(rec);
+    }
+  }
+
+  // Same value spelled differently (case, spaces, hyphens): warn, don't merge.
+  for (const field of ['format','category','creator'].filter(f => f !== 'format' || has.format)){
+    const spell = groupBy(rows, r => r[field].toLowerCase().replace(/[\s_-]+/g, ' '));
+    for (const list of spell.values()){
+      const variants = [...new Set(list.map(r => r[field]))];
+      if (variants.length > 1) issues.push({line:'—', severity:'warning', creator:'', field,
+        msg:`Same ${field} spelled differently: ${variants.map(x => `"${x}"`).join(', ')}. They are counted separately until you make them match.`});
+    }
+  }
+  for (const [c, list] of groupBy(rows, r => r.creator)){
+    const cats = [...new Set(list.map(r => r.category))];
+    if (cats.length > 1) issues.push({line:'—', severity:'warning', creator:c, field:'category',
+      msg:`Creator appears in ${cats.length} categories (${cats.join(', ')}), so they are shown once per category.`});
+  }
+  return {rows, issues, has};
+}
+
+// ---------- metrics ----------
+function stats(rows){
+  const dates = rows.map(r => r.postDate);
+  const spanDays = (Math.max(...dates) - Math.min(...dates)) / DAY + 1;   // inclusive
+  const weeks = Math.max(7, spanDays) / 7;
+  return {
+    n: rows.length,
+    medViews: median(rows.map(r => r.views)),
+    medER: median(rows.map(r => r.er)),
+    medReach: median(rows.map(r => r.reach)),
+    ppw: rows.length / weeks,
+    immature: rows.filter(r => r.immature).length,
+    rounded: rows.filter(r => r.rounded).length,
+  };
+}
+function groupStats(rows, keyFn, labelFn){
+  return [...groupBy(rows, keyFn).values()].map(list => ({...labelFn(list[0]), ...stats(list)}));
+}
+const filtered = () => { const c = $('#category').value; return c ? state.rows.filter(r => r.category === c) : state.rows; };
+
+// ---------- table rendering ----------
+const METRIC_COLS = [
+  {key:'n',        label:'Posts',                   num:true, fmt:fmtInt},
+  {key:'medViews', label:'Median views',            num:true, fmt:fmtInt},
+  {key:'medER',    label:'Median engagement rate',  num:true, fmt:fmtPct},
+  {key:'medReach', label:'Median views ÷ followers',num:true, fmt:fmtReach, needs:'followers'},
+  {key:'ppw',      label:'Posts / week',            num:true, fmt:v => v.toFixed(1)},
+  {key:'note',     label:'Note', sortable:false, html:true,
+   fmt:(_, r) => [r.n < minPosts() ? `<span class="flag">⚠ fewer than ${minPosts()} posts, too few to judge</span>` : '',
+                  r.immature ? `<span class="flag">⚠ ${r.immature} post(s) recorded &lt;${MATURE_DAYS} days after posting</span>` : '',
+                  r.rounded ? `<span class="flag">≈ ${r.rounded} of ${r.n} post(s) use rounded counts, so values are approximate</span>` : '']
+                 .filter(Boolean).join('<br>')},
+];
+const metricCols = () => METRIC_COLS.filter(c => !c.needs || state.has[c.needs]);
+const noFormat = what => `<p class="empty">No format data. ${what} will appear here once data/posts.csv has a <code>format</code> column.</p>`;
+const cantBuild = (what, col) => `<div class="banner warn">✕ <b>${what}</b> can't be built: the data has no <code>${col}</code> column. Add one to data/posts.csv to enable it.</div>`;
+function renderTable(id, cols, data, defaultSort){
+  const s = state.sort[id] || (state.sort[id] = defaultSort);
+  const sorted = [...data].sort((a, b) => {
+    const x = a[s.key], y = b[s.key];
+    const cmp = typeof x === 'number' ? x - y : String(x).localeCompare(String(y));
+    return s.dir * cmp;
+  });
+  if (!data.length) return `<p class="empty">No valid posts for this selection.</p>`;
+  const th = cols.map(c => {
+    const sortable = c.sortable !== false;
+    const arrow = s.key === c.key ? (s.dir > 0 ? ' ▲' : ' ▼') : '';
+    return `<th class="${c.num ? 'num ' : ''}${sortable ? 'sortable' : ''}" ${sortable ? `data-table="${id}" data-key="${c.key}"` : ''}>${esc(c.label)}${arrow}</th>`;
+  }).join('');
+  const tr = sorted.map(r => `<tr class="${r.n != null && r.n < minPosts() ? 'lown' : ''}">` + cols.map(c => {
+    const val = c.fmt ? c.fmt(r[c.key], r) : r[c.key];
+    return `<td class="${c.num ? 'num' : ''}">${c.html ? val : esc(val)}</td>`;
+  }).join('') + '</tr>').join('');
+  return `<div class="table-wrap"><table><thead><tr>${th}</tr></thead><tbody>${tr}</tbody></table></div>`;
+}
+document.addEventListener('click', e => {
+  const th = e.target.closest('th.sortable');
+  if (!th) return;
+  const s = state.sort[th.dataset.table];
+  state.sort[th.dataset.table] = s && s.key === th.dataset.key ? {key:s.key, dir:-s.dir}
+    : {key:th.dataset.key, dir: ['creator','category','format','bucketLabel','name','type'].includes(th.dataset.key) ? 1 : -1};
+  render();
+});
+
+// ---------- views ----------
+function renderCreators(rows){
+  const data = groupStats(rows, r => r.creator + '\u0000' + r.category, r => ({creator:r.creator, category:r.category}));
+  return `<h2>Creator comparison</h2>
+    <p class="hint">One row per creator per category. Grey rows have fewer posts than the minimum you set. Click a column header to sort.</p>` +
+    renderTable('creators', [{key:'creator', label:'Creator'}, {key:'category', label:'Category'}, ...metricCols()], data, {key:'medER', dir:-1});
+}
+function renderFormats(rows){
+  const mixed = !$('#category').value && new Set(rows.map(r => r.category)).size > 1;
+  const byFormat = groupStats(rows, r => r.format, r => ({format:r.format}));
+  const byBucket = groupStats(rows, r => r.bucket, r => ({bucket:r.bucket, bucketLabel:BUCKETS[r.bucket].label}));
+  const byBoth = groupStats(rows, r => r.format + '\u0000' + r.bucket, r => ({format:r.format, bucket:r.bucket, bucketLabel:BUCKETS[r.bucket].label}));
+  const bucketCol = {key:'bucket', label:'Length', fmt:(_, r) => r.bucketLabel};
+  return (mixed ? `<div class="banner warn">⚠ These tables mix categories. Pick one category for a fair comparison.</div>` : '') +
+    `<h2>By format</h2>` + (!state.has.format ? noFormat('Format comparison') : renderTable('fmt', [{key:'format', label:'Format'}, ...metricCols()], byFormat, {key:'medER', dir:-1})) +
+    `<h2>By length</h2><p class="hint">Each bucket includes its lower bound: a 15s post is in "15s to under 30s", 30s is in "30s to under 60s", 60s is in "60s to under 3 min".</p>` +
+    renderTable('len', [bucketCol, ...metricCols()], byBucket, {key:'bucket', dir:1}) +
+    `<h2>By format and length</h2>` + (!state.has.format ? noFormat('Format × length comparison') :
+    renderTable('fmtlen', [{key:'format', label:'Format'}, bucketCol, ...metricCols()], byBoth, {key:'format', dir:1}));
+}
+
+function buildShortlist(rows){
+  const items = [], summary = [];
+  for (const [cat, catRows] of [...groupBy(rows, r => r.category)].sort((a, b) => a[0].localeCompare(b[0]))){
+    const base = {er: median(catRows.map(r => r.er)), reach: median(catRows.map(r => r.reach)), n: catRows.length};
+    for (const [type, keyFn] of [['Creator', r => r.creator], ['Format', r => r.format]].filter(([t]) => t !== 'Format' || state.has.format)){
+      const groups = [...groupBy(catRows, keyFn)];
+      let passed = 0;
+      for (const [name, list] of groups){
+        const s = stats(list);
+        if (!(s.medER > base.er && s.medReach > base.reach)) continue;
+        passed++;
+        const erX = s.medER / base.er, reachX = s.medReach / base.reach;
+        const warnings = [];
+        if (s.n < minPosts()) warnings.push(`Only ${s.n} post(s): too few to judge (minimum ${minPosts()}).`);
+        if (base.n < minPosts()) warnings.push(`Category baseline uses only ${base.n} post(s).`);
+        if (s.immature) warnings.push(`${s.immature} of ${s.n} post(s) recorded <${MATURE_DAYS} days after posting.`);
+        if (s.rounded) warnings.push(`${s.rounded} of ${s.n} post(s) use rounded counts (e.g. 1.2M), so metrics are approximate.`);
+        items.push({type, name, category:cat, ...s, baseER:base.er, baseReach:base.reach, erX, reachX,
+          reason:`Engagement ${(s.medER*100).toFixed(2)}% vs ${cat} median ${(base.er*100).toFixed(2)}% (${erX.toFixed(2)}×); ` +
+                 `views ÷ followers ${fmtReach(s.medReach)} vs ${fmtReach(base.reach)} (${reachX.toFixed(2)}×); ` +
+                 `median views ${fmtInt(s.medViews)} across ${s.n} post(s).`,
+          warning: warnings.join(' ')});
+      }
+      summary.push(`${cat}: ${passed} of ${groups.length} ${type.toLowerCase()}s passed`);
+    }
+  }
+  // Enough posts first, then the weaker of the two ratios, highest first.
+  items.sort((a, b) => a.type.localeCompare(b.type) || (b.n >= minPosts()) - (a.n >= minPosts()) || Math.min(b.erX, b.reachX) - Math.min(a.erX, a.reachX));
+  return {items, summary};
+}
+const noteKey = it => `pgc-note:${it.type}|${it.name}|${it.category}`;
+function renderShortlist(rows){
+  if (!state.has.followers){
+    state.shortlist = [];
+    return `<h2>Shortlist</h2>` + cantBuild('The shortlist', 'followers') +
+      `<p class="hint">The rule needs both median engagement rate and median views ÷ followers, and views ÷ followers needs follower counts.
+      The rule is not loosened automatically. Engagement rate alone is in the Creators tab.</p>`;
+  }
+  const {items, summary} = buildShortlist(rows);
+  state.shortlist = items;
+  let html = `<h2>Shortlist</h2>
+    <p class="hint">Rule: above the category median on <b>both</b> median engagement rate and median views ÷ followers.
+    Medians are taken over all valid posts in that category. ${esc(summary.join(' · '))}.</p>
+    ${state.has.format ? '' : '<p class="hint">No format data, so only creators are shortlisted. Formats are added automatically once data/posts.csv has a <code>format</code> column.</p>'}
+    <p><button class="primary" id="export" ${items.length ? '' : 'disabled'}>Export shortlist CSV (with notes)</button></p>`;
+  if (!items.length) return html + `<p class="empty">Nothing passes the rule for this selection.</p>`;
+  html += `<div class="table-wrap"><table><thead><tr><th>Type</th><th>Name</th><th>Category</th><th class="num">Posts</th>
+    <th class="num">Median views</th><th class="num">Median engagement rate</th><th class="num">Median views ÷ followers</th>
+    <th>Reason</th><th>Warning</th><th>Your notes</th></tr></thead><tbody>`;
+  items.forEach((it, i) => {
+    html += `<tr><td>${esc(it.type)}</td><td><b>${esc(it.name)}</b></td><td>${esc(it.category)}</td>
+      <td class="num">${it.n}</td><td class="num">${fmtInt(it.medViews)}</td>
+      <td class="num">${fmtPct(it.medER)}<span class="vs">category ${fmtPct(it.baseER)}</span></td>
+      <td class="num">${fmtReach(it.medReach)}<span class="vs">category ${fmtReach(it.baseReach)}</span></td>
+      <td class="reason">${esc(it.reason)}</td><td>${it.warning ? `<span class="flag">⚠ ${esc(it.warning)}</span>` : ''}</td>
+      <td><textarea data-i="${i}" placeholder="Add a note…">${esc(localStorage.getItem(noteKey(it)) || '')}</textarea></td></tr>`;
+  });
+  return html + '</tbody></table></div>';
+}
+document.addEventListener('input', e => {
+  if (e.target.matches('textarea[data-i]')) localStorage.setItem(noteKey(state.shortlist[+e.target.dataset.i]), e.target.value);
+});
+document.addEventListener('click', e => { if (e.target.id === 'export') exportShortlist(); });
+function exportShortlist(){
+  const head = ['type','name','category','posts','median_views','median_engagement_rate','median_views_per_follower','posts_per_week','posts_with_rounded_counts',
+    'category_median_engagement_rate','category_median_views_per_follower','reason','warning','notes','category_filter','data_source','data_label','exported_on'];
+  const today = new Date().toISOString().slice(0,10);
+  const lines = [head.join(',')].concat(state.shortlist.map(it => [it.type, it.name, it.category, it.n, Math.round(it.medViews),
+    it.medER.toFixed(4), it.medReach.toFixed(4), it.ppw.toFixed(2), it.rounded, it.baseER.toFixed(4), it.baseReach.toFixed(4),
+    it.reason, it.warning, localStorage.getItem(noteKey(it)) || '', $('#category').value || 'All categories', state.source.label, state.label, today].map(csvCell).join(',')));
+  const blob = new Blob(['﻿' + lines.join('\r\n')], {type:'text/csv'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `shortlist_${($('#category').value || 'all').replace(/\W+/g, '-')}_${today}${state.source.fake ? '_FAKE' : ''}.csv`;
+  a.click(); URL.revokeObjectURL(a.href);
+}
+function renderIssues(){
+  if (!state.issues.length) return `<p class="empty">No problems found.</p>`;
+  return `<p class="hint">Rows with an <b>error</b> are left out of every metric. Rows with a <b>warning</b> are still used. <b>Rounded</b> rows (counts like 1.2M) are used, but their metrics are approximate. Line numbers count the header as line 1.</p>
+    <div class="table-wrap"><table><thead><tr><th>Line</th><th>Severity</th><th>Creator</th><th>Post URL</th><th>Column</th><th>Problem</th></tr></thead><tbody>` +
+    state.issues.map(i => `<tr><td>${esc(i.line)}</td><td class="sev-${i.severity}">${{error:'✕ error', warning:'⚠ warning', rounded:'≈ rounded'}[i.severity]}</td>
+      <td>${esc(i.creator)}</td><td>${esc(i.url || '')}</td><td>${esc(i.field)}</td><td>${esc(i.msg)}</td></tr>`).join('') + '</tbody></table></div>';
+}
+
+// ---------- page ----------
+function render(){
+  const rows = filtered();
+  $('#tab-creators').innerHTML = renderCreators(rows);
+  $('#tab-formats').innerHTML = renderFormats(rows);
+  $('#tab-shortlist').innerHTML = renderShortlist(rows);
+  $('#tab-issues').innerHTML = renderIssues();
+  const count = sev => state.issues.filter(i => i.severity === sev).length;
+  $('#tabs [data-tab=issues]').textContent = `Data issues (${count('error')} errors, ${count('warning')} warnings, ${count('rounded')} rounded)`;
+}
+function setBanners(list){ $('#banners').innerHTML = list.map(([cls, msg]) => `<div class="banner ${cls}">${msg}</div>`).join(''); }
+
+function ingest(text){
+  const res = validate(parseCSV(text));
+  const fakeBanner = state.source.fake ? [['fake', '⚠ FAKE SAMPLE DATA: these numbers are made up, for trying the app only.']] : [];
+  if (res.fatal){
+    state.rows = []; state.issues = [];
+    setBanners([...fakeBanner, ['err', esc(res.fatal)]]);
+    $('#status').textContent = `Could not read ${state.source.label}.`;
+    render(); return;
+  }
+  state.rows = res.rows; state.issues = res.issues; state.has = res.has;
+  const errRows = new Set(res.issues.filter(i => i.severity === 'error').map(i => i.line)).size;
+  const labelBanner = state.label ? [['info', 'ⓘ ' + esc(state.label)]] : [];
+  setBanners([...labelBanner, ...fakeBanner, ...(errRows ? [['err', `✕ ${errRows} row(s) have errors and are left out. See the <b>Data issues</b> tab.`]] : [])]);
+  $('#status').textContent = `Loaded ${state.source.label} at ${new Date().toLocaleTimeString()}: ${res.rows.length + errRows} rows, ${res.rows.length} used` +
+    (res.rows.some(r => r.rounded) ? `, ${res.rows.filter(r => r.rounded).length} with rounded counts (approximate).` : '.');
+  const sel = $('#category'), cur = sel.value;
+  const cats = [...new Set(res.rows.map(r => r.category))].sort();
+  sel.innerHTML = '<option value="">All categories</option>' + cats.map(c => `<option>${esc(c)}</option>`).join('');
+  sel.value = cats.includes(cur) ? cur : '';
+  render();
+}
+async function load(source){
+  state.source = source;
+  try {
+    const text = source.file ? await source.file.text() : await fetch(source.url, {cache:'no-store'}).then(r => {
+      if (!r.ok) throw Object.assign(new Error(r.status), {status:r.status}); return r.text(); });
+    state.label = source.url === DATA_URL
+      ? await fetch(LABEL_URL, {cache:'no-store'}).then(r => r.ok ? r.text() : '').then(t => t.trim()).catch(() => '') : '';
+    ingest(text);
+  } catch (e){
+    state.rows = []; state.issues = []; render();
+    $('#status').textContent = 'No data loaded.';
+    setBanners([['warn', e.status === 404
+      ? `No <code>${esc(source.url)}</code> yet. Copy <code>data/template.csv</code> to <code>data/posts.csv</code> and add rows.`
+      : source.file ? `Could not read the file again. Click <b>Open CSV…</b> and pick it once more.`
+      : `Could not load <code>${esc(source.url)}</code>. Start the app with <code>python3 -m http.server</code> in this folder (see README), or use <b>Open CSV…</b>.`]]);
+  }
+}
+
+$('#reload').onclick = () => load(state.source || {url:DATA_URL, label:DATA_URL});
+$('#openFile').onclick = () => $('#fileInput').click();
+$('#fileInput').onchange = e => { const f = e.target.files[0]; if (f) load({file:f, label:f.name, fake:/fake/i.test(f.name)}); e.target.value = ''; };
+$('#category').onchange = render;
+$('#minPosts').oninput = () => { localStorage.setItem('pgc-minPosts', minPosts()); render(); };
+$('#tabs').onclick = e => {
+  const b = e.target.closest('button'); if (!b) return;
+  state.tab = b.dataset.tab;
+  document.querySelectorAll('#tabs button').forEach(x => x.classList.toggle('active', x === b));
+  document.querySelectorAll('main > section').forEach(s => s.classList.toggle('hidden', s.id !== 'tab-' + state.tab));
+};
+$('#minPosts').value = localStorage.getItem('pgc-minPosts') || 5;
+load({url:DATA_URL, label:DATA_URL});
+</script>
+</body>
+</html>
